@@ -1,0 +1,484 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Infraestructura de Alta Disponibilidad con NGINX en AWS.
+  Cinco instancias EC2 distribuidas en tres zonas de disponibilidad,
+  balanceadas por un Application Load Balancer (ALB).
+  Laboratorio 2 - MTIC USAC | Analisis y Diseno de Arquitecturas de Sistemas.
+
+# ==============================================================
+# PARAMETROS
+# ==============================================================
+Parameters:
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Nombre del par de llaves SSH previamente creado en tu cuenta AWS.
+
+# ==============================================================
+# RECURSOS
+# ==============================================================
+Resources:
+
+  # ------------------------------------------------------------
+  # RED: VPC, Internet Gateway, Subnets, Rutas
+  # ------------------------------------------------------------
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: VPC-AltaDisponibilidad
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: IGW-AltaDisponibilidad
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: RT-Publica
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  # Subnet publica - Zona de Disponibilidad A
+  SubnetAZ1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: Subnet-Publica-AZ1
+
+  SubnetAZ1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetAZ1
+      RouteTableId: !Ref PublicRouteTable
+
+  # Subnet publica - Zona de Disponibilidad B
+  SubnetAZ2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: Subnet-Publica-AZ2
+
+  SubnetAZ2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetAZ2
+      RouteTableId: !Ref PublicRouteTable
+
+  # Subnet publica - Zona de Disponibilidad C
+  SubnetAZ3:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.3.0/24
+      AvailabilityZone: !Select [2, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: Subnet-Publica-AZ3
+
+  SubnetAZ3RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetAZ3
+      RouteTableId: !Ref PublicRouteTable
+
+  # ------------------------------------------------------------
+  # SEGURIDAD: Security Groups
+  # ------------------------------------------------------------
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Permite trafico HTTP entrante al balanceador de carga
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: SG-ALB
+
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Permite HTTP desde el ALB y SSH para administracion
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: SG-EC2-NGINX
+
+  # ------------------------------------------------------------
+  # COMPUTO: 5 Instancias EC2 con NGINX (t2.micro - Free Tier)
+  # Distribucion: AZ1 x2 | AZ2 x2 | AZ3 x1
+  # ------------------------------------------------------------
+
+  # --- Instancia 1 - AZ A ---
+  EC2Instance1:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: "{{resolve:ssm:/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id}}"
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref SubnetAZ1
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          apt-get update -y
+          apt-get install -y nginx
+          systemctl start nginx
+          systemctl enable nginx
+          cat > /var/www/html/index.html << 'HTMLEOF'
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="UTF-8">
+            <title>Alta Disponibilidad - MTIC USAC</title>
+            <style>
+              * { box-sizing: border-box; margin: 0; padding: 0; }
+              body { font-family: Arial, sans-serif; background: #f0f4f8; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
+              .card { background: white; border-radius: 12px; padding: 40px 60px; text-align: center; box-shadow: 0 4px 20px rgba(0,0,0,0.1); max-width: 500px; }
+              h1 { color: #1a3c5e; font-size: 1.8rem; margin-bottom: 12px; }
+              .badge { display: inline-block; background: #27ae60; color: white; padding: 4px 14px; border-radius: 20px; font-size: 0.85rem; margin-bottom: 20px; }
+              p { color: #555; margin: 6px 0; font-size: 0.95rem; }
+              .server { color: #2980b9; font-weight: bold; margin-top: 16px; font-size: 1rem; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>Alta Disponibilidad con NGINX</h1>
+              <span class="badge">NGINX activo</span>
+              <p>Laboratorio 2 &mdash; AWS CloudFormation</p>
+              <p>Maestria en TIC &mdash; USAC</p>
+              <p class="server">Instancia 1 &mdash; Zona A</p>
+            </div>
+          </body>
+          </html>
+          HTMLEOF
+      Tags:
+        - Key: Name
+          Value: EC2-NGINX-1-AZ1
+
+  # --- Instancia 2 - AZ A ---
+  EC2Instance2:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: "{{resolve:ssm:/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id}}"
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref SubnetAZ1
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          apt-get update -y
+          apt-get install -y nginx
+          systemctl start nginx
+          systemctl enable nginx
+          cat > /var/www/html/index.html << 'HTMLEOF'
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="UTF-8">
+            <title>Alta Disponibilidad - MTIC USAC</title>
+            <style>
+              * { box-sizing: border-box; margin: 0; padding: 0; }
+              body { font-family: Arial, sans-serif; background: #f0f4f8; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
+              .card { background: white; border-radius: 12px; padding: 40px 60px; text-align: center; box-shadow: 0 4px 20px rgba(0,0,0,0.1); max-width: 500px; }
+              h1 { color: #1a3c5e; font-size: 1.8rem; margin-bottom: 12px; }
+              .badge { display: inline-block; background: #27ae60; color: white; padding: 4px 14px; border-radius: 20px; font-size: 0.85rem; margin-bottom: 20px; }
+              p { color: #555; margin: 6px 0; font-size: 0.95rem; }
+              .server { color: #2980b9; font-weight: bold; margin-top: 16px; font-size: 1rem; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>Alta Disponibilidad con NGINX</h1>
+              <span class="badge">NGINX activo</span>
+              <p>Laboratorio 2 &mdash; AWS CloudFormation</p>
+              <p>Maestria en TIC &mdash; USAC</p>
+              <p class="server">Instancia 2 &mdash; Zona A</p>
+            </div>
+          </body>
+          </html>
+          HTMLEOF
+      Tags:
+        - Key: Name
+          Value: EC2-NGINX-2-AZ1
+
+  # --- Instancia 3 - AZ B ---
+  EC2Instance3:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: "{{resolve:ssm:/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id}}"
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref SubnetAZ2
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          apt-get update -y
+          apt-get install -y nginx
+          systemctl start nginx
+          systemctl enable nginx
+          cat > /var/www/html/index.html << 'HTMLEOF'
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="UTF-8">
+            <title>Alta Disponibilidad - MTIC USAC</title>
+            <style>
+              * { box-sizing: border-box; margin: 0; padding: 0; }
+              body { font-family: Arial, sans-serif; background: #f0f4f8; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
+              .card { background: white; border-radius: 12px; padding: 40px 60px; text-align: center; box-shadow: 0 4px 20px rgba(0,0,0,0.1); max-width: 500px; }
+              h1 { color: #1a3c5e; font-size: 1.8rem; margin-bottom: 12px; }
+              .badge { display: inline-block; background: #27ae60; color: white; padding: 4px 14px; border-radius: 20px; font-size: 0.85rem; margin-bottom: 20px; }
+              p { color: #555; margin: 6px 0; font-size: 0.95rem; }
+              .server { color: #e67e22; font-weight: bold; margin-top: 16px; font-size: 1rem; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>Alta Disponibilidad con NGINX</h1>
+              <span class="badge">NGINX activo</span>
+              <p>Laboratorio 2 &mdash; AWS CloudFormation</p>
+              <p>Maestria en TIC &mdash; USAC</p>
+              <p class="server">Instancia 3 &mdash; Zona B</p>
+            </div>
+          </body>
+          </html>
+          HTMLEOF
+      Tags:
+        - Key: Name
+          Value: EC2-NGINX-3-AZ2
+
+  # --- Instancia 4 - AZ B ---
+  EC2Instance4:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: "{{resolve:ssm:/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id}}"
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref SubnetAZ2
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          apt-get update -y
+          apt-get install -y nginx
+          systemctl start nginx
+          systemctl enable nginx
+          cat > /var/www/html/index.html << 'HTMLEOF'
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="UTF-8">
+            <title>Alta Disponibilidad - MTIC USAC</title>
+            <style>
+              * { box-sizing: border-box; margin: 0; padding: 0; }
+              body { font-family: Arial, sans-serif; background: #f0f4f8; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
+              .card { background: white; border-radius: 12px; padding: 40px 60px; text-align: center; box-shadow: 0 4px 20px rgba(0,0,0,0.1); max-width: 500px; }
+              h1 { color: #1a3c5e; font-size: 1.8rem; margin-bottom: 12px; }
+              .badge { display: inline-block; background: #27ae60; color: white; padding: 4px 14px; border-radius: 20px; font-size: 0.85rem; margin-bottom: 20px; }
+              p { color: #555; margin: 6px 0; font-size: 0.95rem; }
+              .server { color: #e67e22; font-weight: bold; margin-top: 16px; font-size: 1rem; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>Alta Disponibilidad con NGINX</h1>
+              <span class="badge">NGINX activo</span>
+              <p>Laboratorio 2 &mdash; AWS CloudFormation</p>
+              <p>Maestria en TIC &mdash; USAC</p>
+              <p class="server">Instancia 4 &mdash; Zona B</p>
+            </div>
+          </body>
+          </html>
+          HTMLEOF
+      Tags:
+        - Key: Name
+          Value: EC2-NGINX-4-AZ2
+
+  # --- Instancia 5 - AZ C ---
+  EC2Instance5:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: "{{resolve:ssm:/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id}}"
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref SubnetAZ3
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          apt-get update -y
+          apt-get install -y nginx
+          systemctl start nginx
+          systemctl enable nginx
+          cat > /var/www/html/index.html << 'HTMLEOF'
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="UTF-8">
+            <title>Alta Disponibilidad - MTIC USAC</title>
+            <style>
+              * { box-sizing: border-box; margin: 0; padding: 0; }
+              body { font-family: Arial, sans-serif; background: #f0f4f8; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
+              .card { background: white; border-radius: 12px; padding: 40px 60px; text-align: center; box-shadow: 0 4px 20px rgba(0,0,0,0.1); max-width: 500px; }
+              h1 { color: #1a3c5e; font-size: 1.8rem; margin-bottom: 12px; }
+              .badge { display: inline-block; background: #27ae60; color: white; padding: 4px 14px; border-radius: 20px; font-size: 0.85rem; margin-bottom: 20px; }
+              p { color: #555; margin: 6px 0; font-size: 0.95rem; }
+              .server { color: #8e44ad; font-weight: bold; margin-top: 16px; font-size: 1rem; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>Alta Disponibilidad con NGINX</h1>
+              <span class="badge">NGINX activo</span>
+              <p>Laboratorio 2 &mdash; AWS CloudFormation</p>
+              <p>Maestria en TIC &mdash; USAC</p>
+              <p class="server">Instancia 5 &mdash; Zona C</p>
+            </div>
+          </body>
+          </html>
+          HTMLEOF
+      Tags:
+        - Key: Name
+          Value: EC2-NGINX-5-AZ3
+
+  # ------------------------------------------------------------
+  # BALANCEO DE CARGA
+  # ------------------------------------------------------------
+  ALBTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: TG-NGINX-5instancias
+      Port: 80
+      Protocol: HTTP
+      VpcId: !Ref VPC
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetType: instance
+      Targets:
+        - Id: !Ref EC2Instance1
+          Port: 80
+        - Id: !Ref EC2Instance2
+          Port: 80
+        - Id: !Ref EC2Instance3
+          Port: 80
+        - Id: !Ref EC2Instance4
+          Port: 80
+        - Id: !Ref EC2Instance5
+          Port: 80
+      Tags:
+        - Key: Name
+          Value: TG-NGINX
+
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: ALB-AltaDisponibilidad
+      Scheme: internet-facing
+      Type: application
+      Subnets:
+        - !Ref SubnetAZ1
+        - !Ref SubnetAZ2
+        - !Ref SubnetAZ3
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: ALB-AltaDisponibilidad
+
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ALBTargetGroup
+
+# ==============================================================
+# SALIDAS
+# ==============================================================
+Outputs:
+  LoadBalancerDNS:
+    Description: URL del Load Balancer para acceder al sitio web
+    Value: !Sub "http://${ApplicationLoadBalancer.DNSName}"
+
+  EC2Instance1IP:
+    Description: IP publica - Instancia 1 (AZ A)
+    Value: !GetAtt EC2Instance1.PublicIp
+
+  EC2Instance2IP:
+    Description: IP publica - Instancia 2 (AZ A)
+    Value: !GetAtt EC2Instance2.PublicIp
+
+  EC2Instance3IP:
+    Description: IP publica - Instancia 3 (AZ B)
+    Value: !GetAtt EC2Instance3.PublicIp
+
+  EC2Instance4IP:
+    Description: IP publica - Instancia 4 (AZ B)
+    Value: !GetAtt EC2Instance4.PublicIp
+
+  EC2Instance5IP:
+    Description: IP publica - Instancia 5 (AZ C)
+    Value: !GetAtt EC2Instance5.PublicIp
+
+  VPCId:
+    Description: ID de la VPC creada
+    Value: !Ref VPC
